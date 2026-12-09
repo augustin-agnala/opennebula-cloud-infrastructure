@@ -1,0 +1,32 @@
+---
+# Instance AWX gérée par l'AWX Operator.
+# Les réglages de synchronisation Git (timeout, traces) viennent des problèmes
+# rencontrés pour cloner le dépôt GitLab depuis le pod awx-task.
+apiVersion: awx.ansible.com/v1beta1
+kind: AWX
+metadata:
+  name: awx
+  namespace: awx
+spec:
+  service_type: NodePort
+  ingress_type: ingress
+  hostname: awx.lab.example
+  ingress_annotations: |
+    kubernetes.io/ingress.class: traefik
+  postgres_storage_class: local-path
+  postgres_storage_requirements:
+    requests:
+      storage: 8Gi
+  projects_persistence: true
+  projects_existing_claim: awx-projects-claim
+  garbage_collect_secrets: false
+  task_extra_env: |
+    - name: GIT_CURL_VERBOSE
+      value: "1"
+    - name: GIT_TRACE
+      value: "1"
+  extra_settings:
+    - setting: PROJECT_UPDATE_VVV
+      value: "True"
+    - setting: PROJECT_UPDATE_TIMEOUT
+      value: "600"

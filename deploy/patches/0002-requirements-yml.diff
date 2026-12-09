@@ -1,0 +1,15 @@
+--- a/requirements.yml
++++ b/requirements.yml
+@@ -1,9 +1,9 @@
+ ---
+ # NOTE: These are cummulative requirements for both one-deploy and ceph-ansible.
+ collections:
+-  - name: https://opendev.org/openstack/ansible-config_template
+-    version: 1.2.1
+-    type: git
++  #- name: https://opendev.org/openstack/ansible-config_template
++   # version: 1.2.1
++    #type: git
+   - name: ansible.utils
+     version: '>=2.5.0'
+   - name: ansible.posix

@@ -1,0 +1,31 @@
+// Chaîne de déploiement : GitLab -> AWX -> pré-installation -> one-deploy -> post-installation -> tests
+digraph chaine_deploiement {
+  graph [rankdir=TB, bgcolor="white", fontname="Inter", fontsize=13, nodesep=0.3, ranksep=0.55, splines=spline, pad=0.3, newrank=true];
+  node  [shape=box, style="rounded,filled", fontname="Inter", fontsize=12, color="#334155", fillcolor="#F1F5F9", penwidth=1.1, margin="0.16,0.10"];
+  edge  [color="#475569", penwidth=1.2, arrowsize=0.7, fontname="Inter", fontsize=11, fontcolor="#334155"];
+
+  git [label="GitLab de l'équipe\ninventaires, playbooks, patches", fillcolor="#FEF3C7"];
+  awx [label="AWX\nsynchro du projet, job template", fillcolor="#DCFCE7"];
+  ovs [label="Préalable, job séparé :\novs-bridge.yml (br-ovs)", style="rounded,dashed,filled"];
+
+  subgraph cluster_job {
+    label="playbooks/deploy.yml"; labeljust=r; color="#94A3B8"; penwidth=0.8; fontname="Inter"; fontsize=12; style="rounded";
+    pre  [label="1. preinstall.yml\nNFS, clés SSH, paquets"];
+    one  [label="2. one-deploy amont\nmain.yml (abc01b0 + patches)", fillcolor="#E0F2FE"];
+    post [label="3. postinstall.yml\ncontrôles, accès"];
+  }
+
+  tests  [label="Tests HA (Ansible)\nrapports JUnit XML", fillcolor="#DCFCE7"];
+  allure [label="CI GitLab\npublication dans Allure", fillcolor="#FEF3C7"];
+
+  { rank=same; git; awx; ovs; }
+  { rank=same; pre; one; post; }
+  { rank=same; tests; allure; }
+
+  git -> awx [label=" jeton"];
+  awx -> ovs [style=dashed];
+  awx -> pre;
+  pre -> one -> post;
+  post -> tests;
+  tests -> allure [label=" résultats"];
+}

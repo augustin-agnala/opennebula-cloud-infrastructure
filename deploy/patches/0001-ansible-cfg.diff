@@ -1,0 +1,19 @@
+--- a/ansible.cfg
++++ b/ansible.cfg
+@@ -7,7 +7,7 @@
+ library          = ./vendor/ceph-ansible/library/
+ module_utils     = ./vendor/ceph-ansible/module_utils/
+ 
+-inventory              = ./inventory/example.yml
++inventory              = ./inventory/my-opennebula/hosts.yml
+ gathering              = explicit
+ host_key_checking      = false
+ display_skipped_hosts  = true
+@@ -24,6 +24,6 @@
+ [ssh_connection]
+ pipelining = true
+ # Uncomment to disable bastion:
+-ssh_args = -q -o ControlMaster=auto -o ControlPersist=60s
++ssh_args = -o ControlMaster=auto -o ControlPersist=60s
+ # Uncomment to enable bastion:
+ #ssh_args = -q -o ControlMaster=auto -o ControlPersist=60s -F inventory/.one-deploy/bastion

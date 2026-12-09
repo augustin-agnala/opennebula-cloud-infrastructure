@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="OpenNebula Tests" tests="5" failures="0">
+  <testsuite name="Frontend Tests">
+    <!-- SERVICE -->
+    <testcase name="OpenNebula Service">
+            <system-out>Service OpenNebula is running</system-out>
+          </testcase>
+
+    <!-- AUTH -->
+    <testcase name="Oneadmin login">
+            <system-out>oneuser command successful</system-out>
+          </testcase>
+
+    <!-- DATASTORES -->
+    <testcase name="Datastores available">
+            <system-out>Found 3 datastore(s)</system-out>
+          </testcase>
+
+    <!-- HOSTS -->
+    <testcase name="Hosts available">
+            <system-out>Found 1 host(s)</system-out>
+          </testcase>
+
+    <!-- NETWORKS -->
+    <testcase name="Virtual networks">
+            <system-out>Virtual networks command successful</system-out>
+          </testcase>
+
+  </testsuite>
+</testsuites>

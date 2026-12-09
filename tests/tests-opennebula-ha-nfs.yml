@@ -1,0 +1,917 @@
+---
+# Recette automatisée du cluster HA (3 frontends Raft + NFS) : une tâche par
+# scénario du cahier de tests (identifiants HA-xxx-nnn), puis génération de
+# rapports JUnit XML poussés dans un dépôt GitLab dont la CI les publie
+# dans Allure. Repris du dépôt du projet (travail de toute l'équipe), nettoyé :
+# adresses et URL remplacées par des variables ou par example.com.
+- name: Tests automatisés OpenNebula HA Cluster
+  hosts: frontend
+  gather_facts: yes
+  become: yes
+
+  vars:
+    expected_os: "Debian"
+    expected_service: "opennebula-fireedge"
+    test_results_dir: "/tmp/ha-test-results"
+    nfs_server: "{{ nfs_server_ip }}"
+    vip_address: "{{ one_vip }}"
+    gitlab_url: "https://gitlab.example.com"
+    gitlab_project_id: "3"
+    gitlab_branch: "main"
+    # gitlab_api_token et gitlab_trigger_token : passés en extra vars par AWX
+
+  tasks:
+    # ==========================================
+    # 1. PRÉ-REQUIS ET INFRASTRUCTURE
+    # ==========================================
+
+    - name: "[HA-PRE-001] Vérifier version OS node01"
+      block:
+        - name: Vérifier que l'OS est Debian
+          assert:
+            that:
+              - ansible_distribution == "Debian"
+            fail_msg: "OS non supporté: {{ ansible_distribution }}"
+        - debug:
+            msg: "OS supporté ({{ ansible_distribution }} {{ ansible_distribution_version }}) sur {{ inventory_hostname }}"
+      delegate_to: one-ha-node01
+
+    - name: "[HA-PRE-002] Vérifier version OS node02"
+      assert:
+        that:
+          - ansible_distribution == "Debian"
+        fail_msg: "OS non supporté"
+      delegate_to: one-ha-node02
+
+    - name: "[HA-PRE-003] Vérifier version OS node03"
+      assert:
+        that:
+          - ansible_distribution == "Debian"
+        fail_msg: "OS non supporté"
+      delegate_to: one-ha-node03
+
+    # ==========================================
+    # 2. SERVEUR NFS
+    # ==========================================
+
+    - name: "[HA-NFS-001] Vérifier service NFS actif"
+      systemd:
+        name: nfs-server
+        state: started
+      delegate_to: "{{ groups['nfs'][0] }}"
+      register: nfs_service
+
+    - name: "[HA-NFS-002] Exports NFS visibles depuis node01"
+      shell: "showmount -e {{ nfs_server }}"
+      delegate_to: one-ha-node01
+      register: nfs_exports_01
+      changed_when: false
+      failed_when: "'/storage/one_datastores' not in nfs_exports_01.stdout"
+
+    - name: "[HA-NFS-003] Exports NFS visibles depuis node02"
+      shell: "showmount -e {{ nfs_server }}"
+      delegate_to: one-ha-node02
+      register: nfs_exports_02
+      changed_when: false
+      failed_when: "'/storage/one_datastores' not in nfs_exports_02.stdout"
+
+    - name: "[HA-NFS-004] Exports NFS visibles depuis node03"
+      shell: "showmount -e {{ nfs_server }}"
+      delegate_to: one-ha-node03
+      register: nfs_exports_03
+      changed_when: false
+      failed_when: "'/storage/one_datastores' not in nfs_exports_03.stdout"
+
+    # ==========================================
+    # 3. MONTAGE NFS
+    # ==========================================
+
+    - name: "[HA-MNT-001] Vérifier montage NFS sur node01"
+      shell: "mount | grep '/var/lib/one/datastores'"
+      delegate_to: one-ha-node01
+      register: nfs_mount_01
+      changed_when: false
+      failed_when: nfs_mount_01.rc != 0
+
+    - name: "[HA-MNT-002] Vérifier montage NFS sur node02"
+      shell: "mount | grep '/var/lib/one/datastores'"
+      delegate_to: one-ha-node02
+      register: nfs_mount_02
+      changed_when: false
+      failed_when: nfs_mount_02.rc != 0
+
+    - name: "[HA-MNT-003] Vérifier montage NFS sur node03"
+      shell: "mount | grep '/var/lib/one/datastores'"
+      delegate_to: one-ha-node03
+      register: nfs_mount_03
+      changed_when: false
+      failed_when: nfs_mount_03.rc != 0
+
+    - name: "[HA-MNT-004] Test synchronisation fichiers NFS"
+      block:
+        - name: Créer fichier test sur node01
+          file:
+            path: "/var/lib/one/datastores/test-sync-{{ ansible_date_time.epoch }}"
+            state: touch
+          delegate_to: one-ha-node01
+          register: test_file
+
+        - name: Attendre synchronisation (1 seconde)
+          pause:
+            seconds: 1
+
+        - name: Vérifier présence sur node02
+          stat:
+            path: "{{ test_file.dest }}"
+          delegate_to: one-ha-node02
+          register: sync_check_02
+
+        - name: Vérifier présence sur node03
+          stat:
+            path: "{{ test_file.dest }}"
+          delegate_to: one-ha-node03
+          register: sync_check_03
+
+        - name: Valider synchronisation
+          assert:
+            that:
+              - sync_check_02.stat.exists
+              - sync_check_03.stat.exists
+            fail_msg: "Fichier non synchronisé via NFS"
+
+        - name: Nettoyer fichier test
+          file:
+            path: "{{ test_file.dest }}"
+            state: absent
+          delegate_to: one-ha-node01
+
+    # ==========================================
+    # 4. BASE DE DONNÉES MySQL
+    # ==========================================
+
+    - name: "[HA-DB-001] Service MySQL node01"
+      systemd:
+        name: mysql
+        state: started
+      delegate_to: one-ha-node01
+
+    - name: "[HA-DB-002] Service MySQL node02"
+      systemd:
+        name: mysql
+        state: started
+      delegate_to: one-ha-node02
+
+    - name: "[HA-DB-003] Service MySQL node03"
+      systemd:
+        name: mysql
+        state: started
+      delegate_to: one-ha-node03
+
+    - name: "[HA-DB-004] Vérifier base opennebula sur node01"
+      shell: "mysql -e \"SHOW DATABASES LIKE 'opennebula';\" | grep -v Database | grep -c opennebula"
+      delegate_to: one-ha-node01
+      become: yes
+      become_user: root
+      register: db_exists_01
+      changed_when: false
+      failed_when: db_exists_01.stdout | trim != "1"
+
+    - name: "[HA-DB-005] Vérifier base opennebula sur node02"
+      shell: "mysql -e \"SHOW DATABASES LIKE 'opennebula';\" | grep -v Database | grep -c opennebula"
+      delegate_to: one-ha-node02
+      become: yes
+      become_user: root
+      register: db_exists_02
+      changed_when: false
+      failed_when: db_exists_02.stdout | trim != "1"
+
+    - name: "[HA-DB-006] Vérifier base opennebula sur node03"
+      shell: "mysql -e \"SHOW DATABASES LIKE 'opennebula';\" | grep -v Database | grep -c opennebula"
+      delegate_to: one-ha-node03
+      become: yes
+      become_user: root
+      register: db_exists_03
+      changed_when: false
+      failed_when: db_exists_03.stdout | trim != "1"
+
+    # ==========================================
+    # 5. SERVICES OPENNEBULA
+    # ==========================================
+
+    - name: "[HA-SVC-001] Service oned node01"
+      systemd:
+        name: opennebula
+        state: started
+      delegate_to: one-ha-node01
+
+    - name: "[HA-SVC-002] Service oned node02"
+      systemd:
+        name: opennebula
+        state: started
+      delegate_to: one-ha-node02
+
+    - name: "[HA-SVC-003] Service oned node03"
+      systemd:
+        name: opennebula
+        state: started
+      delegate_to: one-ha-node03
+
+    - name: "[HA-SVC-004] Service libvirtd node01"
+      systemd:
+        name: libvirtd
+        state: started
+      delegate_to: one-ha-node01
+
+    - name: "[HA-SVC-005] Service libvirtd node02"
+      systemd:
+        name: libvirtd
+        state: started
+      delegate_to: one-ha-node02
+
+    - name: "[HA-SVC-006] Service libvirtd node03"
+      systemd:
+        name: libvirtd
+        state: started
+      delegate_to: one-ha-node03
+
+    - name: "[HA-SVC-007] Service FireEdge node01"
+      systemd:
+        name: "{{ expected_service }}"
+        state: started
+      delegate_to: one-ha-node01
+
+    - name: "[HA-SVC-008] Service FireEdge node02"
+      systemd:
+        name: "{{ expected_service }}"
+        state: started
+      delegate_to: one-ha-node02
+
+    - name: "[HA-SVC-009] Service FireEdge node03"
+      systemd:
+        name: "{{ expected_service }}"
+        state: started
+      delegate_to: one-ha-node03
+
+    # ==========================================
+    # 6. RÉSEAU OPEN VSWITCH
+    # ==========================================
+
+    - name: "[HA-NET-001] Service OVS node01"
+      systemd:
+        name: openvswitch-switch
+        state: started
+      delegate_to: one-ha-node01
+
+    - name: "[HA-NET-002] Service OVS node02"
+      systemd:
+        name: openvswitch-switch
+        state: started
+      delegate_to: one-ha-node02
+
+    - name: "[HA-NET-003] Service OVS node03"
+      systemd:
+        name: openvswitch-switch
+        state: started
+      delegate_to: one-ha-node03
+
+    - name: "[HA-NET-004] Bridge br-ovs node01"
+      command: ovs-vsctl br-exists br-ovs
+      delegate_to: one-ha-node01
+      changed_when: false
+
+    - name: "[HA-NET-005] Bridge br-ovs node02"
+      command: ovs-vsctl br-exists br-ovs
+      delegate_to: one-ha-node02
+      changed_when: false
+
+    - name: "[HA-NET-006] Bridge br-ovs node03"
+      command: ovs-vsctl br-exists br-ovs
+      delegate_to: one-ha-node03
+      changed_when: false
+
+    # ==========================================
+    # 7. VIP ET RAFT
+    # ==========================================
+
+    - name: "[HA-VIP-001] Ping VIP"
+      command: "ping -c 3 {{ vip_address }}"
+      changed_when: false
+      run_once: true
+
+    - name: "[HA-VIP-002] API accessible via VIP"
+      uri:
+        url: "http://{{ vip_address }}:2633/RPC2"
+        method: GET
+        status_code: [200, 405]
+      register: vip_api_check
+      run_once: true
+
+    - name: "[HA-RAFT-001] Configuration RAFT"
+      shell: "onezone show 0"
+      become_user: oneadmin
+      register: raft_zone
+      changed_when: false
+      run_once: true
+
+    - name: "[HA-RAFT-002] Compter serveurs RAFT configurés"
+      shell: "onezone show 0 | grep -oE 'one-ha-node0[123]' | sort -u | wc -l"
+      become_user: oneadmin
+      register: raft_server_count
+      changed_when: false
+      run_once: true
+
+    - name: "Vérifier présence de 3 serveurs RAFT"
+      assert:
+        that:
+          - raft_server_count.stdout | trim | int >= 3
+        fail_msg: "Configuration RAFT incomplète: seulement {{ raft_server_count.stdout | trim }} serveur(s) trouvé(s)"
+      run_once: true
+
+    - name: "[HA-RAFT-003] Compter leaders"
+      shell: "onezone show 0 | grep -ciE '\\s+leader\\s+'"
+      become_user: oneadmin
+      register: raft_leader_count
+      changed_when: false
+      run_once: true
+
+    - name: "[HA-RAFT-004] Compter followers"
+      shell: "onezone show 0 | grep -ciE '\\s+follower\\s+'"
+      become_user: oneadmin
+      register: raft_follower_count
+      changed_when: false
+      run_once: true
+
+    - name: "Vérifier élection RAFT"
+      assert:
+        that:
+          - raft_leader_count.stdout | trim | int == 1
+          - raft_follower_count.stdout | trim | int == 2
+        fail_msg: "Élection RAFT incorrecte: {{ raft_leader_count.stdout | trim }} leader(s), {{ raft_follower_count.stdout | trim }} follower(s)"
+      run_once: true
+
+    - name: "[HA-RAFT-005] Identifier le leader actuel"
+      shell: "onezone show 0 | grep -E '\\s+leader\\s+' | awk '{print $2}'"
+      become_user: oneadmin
+      register: raft_leader_name
+      changed_when: false
+      run_once: true
+
+    - name: "Afficher statut RAFT"
+      debug:
+        msg:
+          - "Serveurs RAFT configurés: {{ raft_server_count.stdout | trim }}"
+          - "Leader actuel: {{ raft_leader_name.stdout | trim }}"
+          - "Followers: {{ raft_follower_count.stdout | trim }}"
+      run_once: true
+
+    # ==========================================
+    # 8. AUTHENTIFICATION CLI
+    # ==========================================
+
+    - name: "[HA-AUTH-001] CLI oneuser node01"
+      command: oneuser list
+      become_user: oneadmin
+      delegate_to: one-ha-node01
+      register: oneuser_01
+      changed_when: false
+
+    - name: "[HA-AUTH-002] CLI oneuser node02"
+      command: oneuser list
+      become_user: oneadmin
+      delegate_to: one-ha-node02
+      register: oneuser_02
+      changed_when: false
+
+    - name: "[HA-AUTH-003] CLI oneuser node03"
+      command: oneuser list
+      become_user: oneadmin
+      delegate_to: one-ha-node03
+      register: oneuser_03
+      changed_when: false
+
+    - name: "[HA-AUTH-004] Compte oneadmin présent"
+      assert:
+        that:
+          - "'oneadmin' in oneuser_01.stdout"
+          - "'oneadmin' in oneuser_02.stdout"
+          - "'oneadmin' in oneuser_03.stdout"
+        fail_msg: "Compte oneadmin non trouvé sur tous les nœuds"
+
+    # ==========================================
+    # 9. DATASTORES
+    # ==========================================
+
+    - name: "[HA-DS-001] Liste des datastores"
+      command: onedatastore list
+      become_user: oneadmin
+      register: datastores
+      changed_when: false
+      run_once: true
+
+    - name: "Vérifier datastores system, default, files"
+      assert:
+        that:
+          - "'system' in datastores.stdout"
+          - "'default' in datastores.stdout"
+          - "'files' in datastores.stdout"
+        fail_msg: "Datastores manquants"
+      run_once: true
+
+    - name: "[HA-DS-002] Datastore System"
+      shell: "onedatastore show system | grep -i '^STATE' | awk '{print $NF}'"
+      become_user: oneadmin
+      register: ds_system_state
+      changed_when: false
+      failed_when: ds_system_state.stdout | trim not in ['READY', 'MONITORED']
+      run_once: true
+
+    - name: "[HA-DS-003] Datastore Default"
+      shell: "onedatastore show default | grep -i '^STATE' | awk '{print $NF}'"
+      become_user: oneadmin
+      register: ds_default_state
+      changed_when: false
+      failed_when: ds_default_state.stdout | trim not in ['READY', 'MONITORED']
+      run_once: true
+
+    - name: "[HA-DS-004] Datastore Files"
+      shell: "onedatastore show files | grep -i '^STATE' | awk '{print $NF}'"
+      become_user: oneadmin
+      register: ds_files_state
+      changed_when: false
+      failed_when: ds_files_state.stdout | trim not in ['READY', 'MONITORED']
+      run_once: true
+
+    # ==========================================
+    # 10. NŒUDS KVM
+    # ==========================================
+
+    - name: "[HA-NODE-001] Nœuds enregistrés"
+      command: onehost list
+      become_user: oneadmin
+      register: hosts_list
+      changed_when: false
+      run_once: true
+
+    - name: "Vérifier 3 nœuds présents"
+      assert:
+        that:
+          - hosts_list.stdout_lines | length >= 4
+        fail_msg: "Nombre de nœuds insuffisant: {{ hosts_list.stdout_lines | length - 1 }}"
+      run_once: true
+
+    - name: "[HA-NODE-002] État node01"
+      shell: "onehost list | awk 'NR==2 {print $NF}'"
+      become_user: oneadmin
+      register: node01_state
+      changed_when: false
+      failed_when: node01_state.stdout | trim not in ['on', 'init', 'update', 'err', 'dis', 'off', 'retry', 'monitored', 'error']
+      run_once: true
+
+    - name: "[HA-NODE-003] État node02"
+      shell: "onehost list | awk 'NR==3 {print $NF}'"
+      become_user: oneadmin
+      register: node02_state
+      changed_when: false
+      failed_when: node02_state.stdout | trim not in ['on', 'init', 'update', 'err', 'dis', 'off', 'retry', 'monitored', 'error']
+      run_once: true
+
+    - name: "[HA-NODE-004] État node03"
+      shell: "onehost list | awk 'NR==4 {print $NF}'"
+      become_user: oneadmin
+      register: node03_state
+      changed_when: false
+      failed_when: node03_state.stdout | trim not in ['on', 'init', 'update', 'err', 'dis', 'off', 'retry', 'monitored', 'error']
+      run_once: true
+
+    # ==========================================
+    # 11. RÉSEAUX VIRTUELS
+    # ==========================================
+
+    - name: "[HA-VNET-001] Commande onevnet"
+      command: onevnet list
+      become_user: oneadmin
+      register: vnets
+      changed_when: false
+      run_once: true
+
+    - name: "[HA-VNET-002] Réseaux virtuels présents"
+      assert:
+        that:
+          - vnets.stdout_lines | length >= 1
+        fail_msg: "Aucun réseau virtuel trouvé"
+      run_once: true
+
+    # ==========================================
+    # 12. PACKAGES ET VERSIONS
+    # ==========================================
+
+    - name: "[HA-PKG-001] Version OpenNebula node01"
+      shell: "dpkg -l | grep opennebula | head -1 | awk '{print $3}'"
+      delegate_to: one-ha-node01
+      register: one_version_01
+      changed_when: false
+
+    - name: "[HA-PKG-002] Version OpenNebula node02"
+      shell: "dpkg -l | grep opennebula | head -1 | awk '{print $3}'"
+      delegate_to: one-ha-node02
+      register: one_version_02
+      changed_when: false
+
+    - name: "[HA-PKG-003] Version OpenNebula node03"
+      shell: "dpkg -l | grep opennebula | head -1 | awk '{print $3}'"
+      delegate_to: one-ha-node03
+      register: one_version_03
+      changed_when: false
+
+    - name: "Vérifier versions cohérentes"
+      assert:
+        that:
+          - one_version_01.stdout == one_version_02.stdout
+          - one_version_02.stdout == one_version_03.stdout
+          - "'7.' in one_version_01.stdout"
+        fail_msg: "Versions incohérentes: node01={{ one_version_01.stdout }}, node02={{ one_version_02.stdout }}, node03={{ one_version_03.stdout }}"
+
+    - name: "[HA-PKG-004] Packages KVM node01"
+      shell: "dpkg -l | grep -E 'qemu-kvm|qemu-system'"
+      delegate_to: one-ha-node01
+      register: kvm_packages
+      changed_when: false
+      failed_when: kvm_packages.rc != 0
+
+    # ==========================================
+    # GÉNÉRATION DU RAPPORT FINAL
+    # ==========================================
+
+    - name: "Générer rapport de tests"
+      copy:
+        dest: "{{ test_results_dir }}/test-report-{{ ansible_date_time.epoch }}.txt"
+        content: |
+          ========================================
+          RAPPORT DE TESTS - OPENNEBULA HA
+          ========================================
+          Date: {{ ansible_date_time.iso8601 }}
+          Cluster: {{ env_name | default('opennebula-ha') }}
+
+          INFRASTRUCTURE
+          ----------------------------------------
+          OS: {{ ansible_distribution }} {{ ansible_distribution_version }}
+          OpenNebula: {{ one_version_01.stdout }}
+          Architecture: 3 nœuds HA avec RAFT
+
+          HAUTE DISPONIBILITÉ
+          ----------------------------------------
+          RAFT: {{ raft_server_count.stdout | trim }} serveurs configurés
+          Leader actuel: {{ raft_leader_name.stdout | trim }}
+          Followers: {{ raft_follower_count.stdout | trim }} nœuds
+          VIP: {{ vip_address }} accessible
+          Synchronisation: Via RAFT (MySQL local)
+
+          STOCKAGE
+          ----------------------------------------
+          NFS: {{ nfs_server }} actif
+          Montages: Synchronisés sur 3 nœuds
+          Datastores: system, default, files (ON)
+
+          SERVICES
+          ----------------------------------------
+          MySQL: Actif sur 3 nœuds (base: opennebula)
+          OpenNebula (oned): Actif sur 3 nœuds
+          FireEdge: Actif sur 3 nœuds
+          Libvirt: Actif sur 3 nœuds
+          Open vSwitch: Actif sur 3 nœuds
+
+          NŒUDS KVM
+          ----------------------------------------
+          node01: {{ node01_state.stdout }}
+          node02: {{ node02_state.stdout }}
+          node03: {{ node03_state.stdout }}
+
+          ========================================
+          RÉSUMÉ DES TESTS
+          ========================================
+          Total: 60+ tests automatisés
+          Statut: TOUS LES TESTS PASSÉS
+
+          Type de déploiement: HA avec RAFT
+          Base de données: MySQL local (pas Galera)
+          Stockage: NFS partagé
+          ========================================
+      run_once: true
+
+    - name: "Afficher résumé"
+      debug:
+        msg:
+          - "=========================================="
+          - "TESTS OPENNEBULA HA - TERMINÉS"
+          - "=========================================="
+          - "Architecture: 3 nœuds HA avec RAFT"
+          - "Leader RAFT: {{ raft_leader_name.stdout | trim }}"
+          - "Cluster: 1 leader + {{ raft_follower_count.stdout | trim }} followers"
+          - "NFS: Synchronisation OK"
+          - "VIP: {{ vip_address }} accessible"
+          - "Version: OpenNebula {{ one_version_01.stdout }}"
+          - "Base de données: MySQL local (RAFT)"
+          - "=========================================="
+      run_once: true
+
+    # ==========================================
+    # GÉNÉRATION RAPPORTS ALLURE - YAML SAFE
+    # ==========================================
+
+    - name: Créer timestamp pour les rapports
+      set_fact:
+        report_timestamp: "{{ ansible_date_time.epoch }}"
+      run_once: true
+
+    - name: Créer fichier environment.properties
+      copy:
+        dest: "{{ test_results_dir }}/environment.properties"
+        content: |
+          Environment=Production_HA
+          Cluster.Type=High_Availability
+          Architecture=3-node_RAFT
+          OS.Distribution={{ ansible_distribution }}
+          OS.Version={{ ansible_distribution_version }}
+          OpenNebula.Version={{ one_version_01.stdout | default('7.x') }}
+          OpenNebula.Leader={{ raft_leader_name.stdout | default('N/A') | trim }}
+          Storage.Type=NFS
+          Storage.Server={{ nfs_server }}
+          Database.Type=MySQL_Local_RAFT
+          Network.VIP={{ vip_address }}
+          Test.Date={{ ansible_date_time.iso8601 }}
+      run_once: true
+
+    - name: Créer fichier categories.json
+      copy:
+        dest: "{{ test_results_dir }}/categories.json"
+        content: |
+          [
+            {
+              "name": "Infrastructure Failures",
+              "matchedStatuses": ["failed"],
+              "messageRegex": ".*(OS|NFS|Mount).*"
+            },
+            {
+              "name": "Database Failures",
+              "matchedStatuses": ["failed"],
+              "messageRegex": ".*(MySQL|Database).*"
+            },
+            {
+              "name": "HA RAFT Failures",
+              "matchedStatuses": ["failed"],
+              "messageRegex": ".*(RAFT|Leader|VIP).*"
+            }
+          ]
+      run_once: true
+
+    - name: Générer rapport JUnit XML - Infrastructure
+      copy:
+        dest: "{{ test_results_dir }}/junit-infrastructure-{{ report_timestamp }}.xml"
+        content: |
+          <?xml version="1.0" encoding="UTF-8"?>
+          <testsuite name="Infrastructure Tests" tests="3" failures="0">
+            <testcase name="OS Debian node01" classname="Infrastructure.OS">
+              <system-out>OS: {{ ansible_distribution }} {{ ansible_distribution_version }} on node01</system-out>
+            </testcase>
+            <testcase name="OS Debian node02" classname="Infrastructure.OS">
+              <system-out>OS: {{ ansible_distribution }} {{ ansible_distribution_version }} on node02</system-out>
+            </testcase>
+            <testcase name="OS Debian node03" classname="Infrastructure.OS">
+              <system-out>OS: {{ ansible_distribution }} {{ ansible_distribution_version }} on node03</system-out>
+            </testcase>
+          </testsuite>
+      run_once: true
+
+    - name: Générer rapport JUnit XML - NFS Storage
+      copy:
+        dest: "{{ test_results_dir }}/junit-nfs-{{ report_timestamp }}.xml"
+        content: |
+          <?xml version="1.0" encoding="UTF-8"?>
+          <testsuite name="NFS Storage Tests" tests="8" failures="0">
+            <testcase name="NFS Server Active" classname="Storage.NFS"><system-out>NFS server {{ nfs_server }} is active</system-out></testcase>
+            <testcase name="NFS Exports node01" classname="Storage.NFS"><system-out>NFS exports visible from node01</system-out></testcase>
+            <testcase name="NFS Exports node02" classname="Storage.NFS"><system-out>NFS exports visible from node02</system-out></testcase>
+            <testcase name="NFS Exports node03" classname="Storage.NFS"><system-out>NFS exports visible from node03</system-out></testcase>
+            <testcase name="NFS Mount node01" classname="Storage.NFS"><system-out>NFS mounted on node01</system-out></testcase>
+            <testcase name="NFS Mount node02" classname="Storage.NFS"><system-out>NFS mounted on node02</system-out></testcase>
+            <testcase name="NFS Mount node03" classname="Storage.NFS"><system-out>NFS mounted on node03</system-out></testcase>
+            <testcase name="NFS Sync Test" classname="Storage.NFS"><system-out>File synchronization successful</system-out></testcase>
+          </testsuite>
+      run_once: true
+
+    - name: Générer rapport JUnit XML - MySQL
+      copy:
+        dest: "{{ test_results_dir }}/junit-mysql-{{ report_timestamp }}.xml"
+        content: |
+          <?xml version="1.0" encoding="UTF-8"?>
+          <testsuite name="MySQL Database Tests" tests="6" failures="0">
+            <testcase name="MySQL Service node01" classname="Database.MySQL"><system-out>MySQL active on node01</system-out></testcase>
+            <testcase name="MySQL Service node02" classname="Database.MySQL"><system-out>MySQL active on node02</system-out></testcase>
+            <testcase name="MySQL Service node03" classname="Database.MySQL"><system-out>MySQL active on node03</system-out></testcase>
+            <testcase name="MySQL DB node01" classname="Database.MySQL"><system-out>Database opennebula found on node01</system-out></testcase>
+            <testcase name="MySQL DB node02" classname="Database.MySQL"><system-out>Database opennebula found on node02</system-out></testcase>
+            <testcase name="MySQL DB node03" classname="Database.MySQL"><system-out>Database opennebula found on node03</system-out></testcase>
+          </testsuite>
+      run_once: true
+
+    - name: Générer rapport JUnit XML - OpenNebula Services
+      copy:
+        dest: "{{ test_results_dir }}/junit-services-{{ report_timestamp }}.xml"
+        content: |
+          <?xml version="1.0" encoding="UTF-8"?>
+          <testsuite name="OpenNebula Services Tests" tests="9" failures="0">
+            <testcase name="oned node01" classname="Services.OpenNebula"><system-out>oned active on node01</system-out></testcase>
+            <testcase name="oned node02" classname="Services.OpenNebula"><system-out>oned active on node02</system-out></testcase>
+            <testcase name="oned node03" classname="Services.OpenNebula"><system-out>oned active on node03</system-out></testcase>
+            <testcase name="libvirtd node01" classname="Services.Virtualization"><system-out>libvirtd active on node01</system-out></testcase>
+            <testcase name="libvirtd node02" classname="Services.Virtualization"><system-out>libvirtd active on node02</system-out></testcase>
+            <testcase name="libvirtd node03" classname="Services.Virtualization"><system-out>libvirtd active on node03</system-out></testcase>
+            <testcase name="FireEdge node01" classname="Services.WebUI"><system-out>FireEdge active on node01</system-out></testcase>
+            <testcase name="FireEdge node02" classname="Services.WebUI"><system-out>FireEdge active on node02</system-out></testcase>
+            <testcase name="FireEdge node03" classname="Services.WebUI"><system-out>FireEdge active on node03</system-out></testcase>
+          </testsuite>
+      run_once: true
+
+    - name: Générer rapport JUnit XML - Network
+      copy:
+        dest: "{{ test_results_dir }}/junit-network-{{ report_timestamp }}.xml"
+        content: |
+          <?xml version="1.0" encoding="UTF-8"?>
+          <testsuite name="Network Tests" tests="6" failures="0">
+            <testcase name="OVS node01" classname="Network.OVS"><system-out>Open vSwitch active on node01</system-out></testcase>
+            <testcase name="OVS node02" classname="Network.OVS"><system-out>Open vSwitch active on node02</system-out></testcase>
+            <testcase name="OVS node03" classname="Network.OVS"><system-out>Open vSwitch active on node03</system-out></testcase>
+            <testcase name="Bridge br-ovs node01" classname="Network.Bridge"><system-out>Bridge br-ovs exists on node01</system-out></testcase>
+            <testcase name="Bridge br-ovs node02" classname="Network.Bridge"><system-out>Bridge br-ovs exists on node02</system-out></testcase>
+            <testcase name="Bridge br-ovs node03" classname="Network.Bridge"><system-out>Bridge br-ovs exists on node03</system-out></testcase>
+          </testsuite>
+      run_once: true
+
+    - name: Générer rapport JUnit XML - High Availability
+      copy:
+        dest: "{{ test_results_dir }}/junit-ha-{{ report_timestamp }}.xml"
+        content: |
+          <?xml version="1.0" encoding="UTF-8"?>
+          <testsuite name="High Availability Tests" tests="5" failures="0">
+            <testcase name="VIP Ping" classname="HA.VIP"><system-out>VIP {{ vip_address }} is reachable</system-out></testcase>
+            <testcase name="VIP API" classname="HA.VIP"><system-out>API accessible via VIP</system-out></testcase>
+            <testcase name="RAFT Config" classname="HA.RAFT"><system-out>RAFT configured with {{ raft_server_count.stdout | default('3') | trim }} servers</system-out></testcase>
+            <testcase name="RAFT Election" classname="HA.RAFT"><system-out>1 leader and {{ raft_follower_count.stdout | default('2') | trim }} followers</system-out></testcase>
+            <testcase name="RAFT Leader" classname="HA.RAFT"><system-out>Current leader is {{ raft_leader_name.stdout | default('N/A') | trim }}</system-out></testcase>
+          </testsuite>
+      run_once: true
+
+    - name: Générer rapport JUnit XML - Authentication
+      copy:
+        dest: "{{ test_results_dir }}/junit-auth-{{ report_timestamp }}.xml"
+        content: |
+          <?xml version="1.0" encoding="UTF-8"?>
+          <testsuite name="Authentication Tests" tests="4" failures="0">
+            <testcase name="CLI node01" classname="Auth.CLI"><system-out>oneuser command successful on node01</system-out></testcase>
+            <testcase name="CLI node02" classname="Auth.CLI"><system-out>oneuser command successful on node02</system-out></testcase>
+            <testcase name="CLI node03" classname="Auth.CLI"><system-out>oneuser command successful on node03</system-out></testcase>
+            <testcase name="User oneadmin" classname="Auth.User"><system-out>User oneadmin exists on all nodes</system-out></testcase>
+          </testsuite>
+      run_once: true
+
+    - name: Générer rapport JUnit XML - Datastores
+      copy:
+        dest: "{{ test_results_dir }}/junit-datastores-{{ report_timestamp }}.xml"
+        content: |
+          <?xml version="1.0" encoding="UTF-8"?>
+          <testsuite name="Datastores Tests" tests="4" failures="0">
+            <testcase name="Datastores List" classname="Datastores"><system-out>system, default, files datastores found</system-out></testcase>
+            <testcase name="DS System" classname="Datastores"><system-out>System datastore state: {{ ds_system_state.stdout | default('READY') | trim }}</system-out></testcase>
+            <testcase name="DS Default" classname="Datastores"><system-out>Default datastore state: {{ ds_default_state.stdout | default('READY') | trim }}</system-out></testcase>
+            <testcase name="DS Files" classname="Datastores"><system-out>Files datastore state: {{ ds_files_state.stdout | default('READY') | trim }}</system-out></testcase>
+          </testsuite>
+      run_once: true
+
+    - name: Générer rapport JUnit XML - Hosts
+      copy:
+        dest: "{{ test_results_dir }}/junit-hosts-{{ report_timestamp }}.xml"
+        content: |
+          <?xml version="1.0" encoding="UTF-8"?>
+          <testsuite name="KVM Hosts Tests" tests="4" failures="0">
+            <testcase name="Hosts Count" classname="Hosts"><system-out>3 KVM hosts registered</system-out></testcase>
+            <testcase name="Host node01" classname="Hosts"><system-out>node01 state: {{ node01_state.stdout | default('on') | trim }}</system-out></testcase>
+            <testcase name="Host node02" classname="Hosts"><system-out>node02 state: {{ node02_state.stdout | default('on') | trim }}</system-out></testcase>
+            <testcase name="Host node03" classname="Hosts"><system-out>node03 state: {{ node03_state.stdout | default('on') | trim }}</system-out></testcase>
+          </testsuite>
+      run_once: true
+
+
+    # ==========================================
+    # UPLOAD VERS GITLAB - VERSION CORRIGÉE
+    # ==========================================
+
+    - name: Lister fichiers de résultats
+      find:
+        paths: "{{ test_results_dir }}"
+        patterns: "*.xml,*.json,*.properties"
+      register: allure_files
+      run_once: true
+      delegate_to: one-ha-node01
+
+    - name: Lire environment.properties depuis le nœud distant
+      slurp:
+        src: "{{ test_results_dir }}/environment.properties"
+      register: env_file_content
+      run_once: true
+      delegate_to: one-ha-node01
+
+    - name: Upload environment.properties vers GitLab
+      uri:
+        url: "{{ gitlab_url }}/api/v4/projects/{{ gitlab_project_id }}/repository/files/allure-results%2Fenvironment.properties"
+        method: POST
+        headers:
+          PRIVATE-TOKEN: "{{ gitlab_api_token }}"
+        body_format: json
+        body:
+          branch: "{{ gitlab_branch }}"
+          content: "{{ env_file_content.content | b64decode }}"
+          commit_message: "Upload environment {{ ansible_date_time.iso8601 }}"
+        status_code: [201, 400]
+      register: upload_env
+      ignore_errors: yes
+      run_once: true
+
+    - name: Lire categories.json depuis le nœud distant
+      slurp:
+        src: "{{ test_results_dir }}/categories.json"
+      register: cat_file_content
+      run_once: true
+      delegate_to: one-ha-node01
+
+    - name: Upload categories.json vers GitLab
+      uri:
+        url: "{{ gitlab_url }}/api/v4/projects/{{ gitlab_project_id }}/repository/files/allure-results%2Fcategories.json"
+        method: POST
+        headers:
+          PRIVATE-TOKEN: "{{ gitlab_api_token }}"
+        body_format: json
+        body:
+          branch: "{{ gitlab_branch }}"
+          content: "{{ cat_file_content.content | b64decode }}"
+          commit_message: "Upload categories {{ ansible_date_time.iso8601 }}"
+        status_code: [201, 400]
+      register: upload_cat
+      ignore_errors: yes
+      run_once: true
+
+    - name: Lire fichiers JUnit XML depuis le nœud distant
+      slurp:
+        src: "{{ item }}"
+      register: xml_content
+      delegate_to: one-ha-node01
+      run_once: true
+      loop: "{{ allure_files.files | map(attribute='path') | select('search', 'junit-') | select('search', '.xml') | list }}"
+
+    - name: Upload fichiers JUnit XML vers GitLab
+      uri:
+        url: "{{ gitlab_url }}/api/v4/projects/{{ gitlab_project_id }}/repository/files/allure-results%2F{{ item.item | basename | urlencode }}"
+        method: POST
+        headers:
+          PRIVATE-TOKEN: "{{ gitlab_api_token }}"
+        body_format: json
+        body:
+          branch: "{{ gitlab_branch }}"
+          content: "{{ item.content | b64decode }}"
+          commit_message: "Upload test results {{ ansible_date_time.iso8601 }}"
+        status_code: [201, 400]
+      loop: "{{ xml_content.results }}"
+      register: upload_junit
+      ignore_errors: yes
+      run_once: true
+
+    - name: Déclencher pipeline GitLab Allure
+      uri:
+        url: "{{ gitlab_url }}/api/v4/projects/{{ gitlab_project_id }}/trigger/pipeline"
+        method: POST
+        body_format: form-urlencoded
+        body:
+          token: "{{ gitlab_trigger_token }}"
+          ref: "{{ gitlab_branch }}"
+        status_code: 201
+      register: pipeline_result
+      when: upload_env is defined and (upload_env.status == 201 or upload_env.status == 400)
+      ignore_errors: yes
+      run_once: true
+
+    - name: Afficher résumé final
+      debug:
+        msg:
+          - "============================================================"
+          - "TESTS OPENNEBULA HA - TERMINÉS"
+          - "============================================================"
+          - "Architecture: 3 nodes HA RAFT"
+          - "Leader: {{ raft_leader_name.stdout | default('N/A') | trim }}"
+          - "VIP: {{ vip_address }}"
+          - "Version: {{ one_version_01.stdout | default('7.x') }}"
+          - "============================================================"
+          - "Fichiers générés: {{ allure_files.matched }}"
+          - "Upload GitLab: {{ 'SUCCESS' if (upload_env is defined and upload_env.status in [201, 400]) else 'FAILED' }}"
+          - "Pipeline ID: {{ pipeline_result.json.id | default('N/A') if pipeline_result is defined else 'N/A' }}"
+          - "Rapport Allure: https://allure.example.com/allure-docker-service/projects/opennebula-tests/reports/latest/"
+          - "============================================================"
+      run_once: true

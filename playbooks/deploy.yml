@@ -1,0 +1,14 @@
+---
+# Chaîne complète lancée par le job template AWX :
+# pré-installation, playbook principal de one-deploy, post-installation.
+# Le chemin ../one-deploy suppose que le dépôt amont est cloné à côté
+# (voir deploy/README.md).
+
+- name: Pré-installation
+  ansible.builtin.import_playbook: preinstall.yml
+
+- name: Déploiement OpenNebula (one-deploy amont)
+  ansible.builtin.import_playbook: ../one-deploy/playbooks/main.yml
+
+- name: Post-installation
+  ansible.builtin.import_playbook: postinstall.yml

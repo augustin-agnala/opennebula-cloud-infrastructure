@@ -1,0 +1,179 @@
+--- a/roles/flow/tasks/config.yml
++++ b/roles/flow/tasks/config.yml
+@@ -1,4 +1,50 @@
+ ---
++# Créer le fichier oneflow_auth avant de configurer le service
++- name: Check if one_auth exists
++  ansible.builtin.stat:
++    path: /var/lib/one/.one/one_auth
++  register: one_auth_file
++  when: inventory_hostname in groups['frontend']
++
++# Créer le fichier oneflow_auth à partir de one_auth
++- name: Ensure oneflow_auth file exists
++  ansible.builtin.copy:
++    src: /var/lib/one/.one/one_auth
++    dest: /var/lib/one/.one/oneflow_auth
++    remote_src: true
++    owner: oneadmin
++    group: oneadmin
++    mode: '0600'
++    force: false
++  when:
++    - inventory_hostname in groups['frontend']
++    - one_auth_file.stat.exists | default(false)
++
++# Attendre que one_auth soit créé si nécessaire (pour les déploiements HA)
++- name: Wait for one_auth to be created
++  ansible.builtin.wait_for:
++    path: /var/lib/one/.one/one_auth
++    timeout: 30
++  when:
++    - inventory_hostname in groups['frontend']
++    - not (one_auth_file.stat.exists | default(false))
++  ignore_errors: true
++
++# Réessayer la création de oneflow_auth après l'attente
++- name: Retry creating oneflow_auth file
++  ansible.builtin.copy:
++    src: /var/lib/one/.one/one_auth
++    dest: /var/lib/one/.one/oneflow_auth
++    remote_src: true
++    owner: oneadmin
++    group: oneadmin
++    mode: '0600'
++    force: false
++  when:
++    - inventory_hostname in groups['frontend']
++    - not (one_auth_file.stat.exists | default(false))
++  ignore_errors: true
++
+ - name: Configure OneFlow Server (:host)
+   opennebula.deploy.cfgtool:
+     dest: /etc/one/oneflow-server.conf
+@@ -8,4 +54,4 @@
+           path: [":host"]
+           value: "{{ flow_bind_addr }}"
+   notify:
+-    - Restart OneFlow Server
++    - Restart OneFlow Server
+\ No newline at end of file
+--- a/roles/gate/tasks/config.yml
++++ b/roles/gate/tasks/config.yml
+@@ -1,4 +1,50 @@
+ ---
++# Vérifier si one_auth existe avant de créer onegate_auth
++- name: Check if one_auth exists
++  ansible.builtin.stat:
++    path: /var/lib/one/.one/one_auth
++  register: one_auth_file
++  when: inventory_hostname in groups['frontend']
++
++# Créer le fichier onegate_auth à partir de one_auth
++- name: Ensure onegate_auth file exists
++  ansible.builtin.copy:
++    src: /var/lib/one/.one/one_auth
++    dest: /var/lib/one/.one/onegate_auth
++    remote_src: true
++    owner: oneadmin
++    group: oneadmin
++    mode: '0600'
++    force: false
++  when:
++    - inventory_hostname in groups['frontend']
++    - one_auth_file.stat.exists | default(false)
++
++# Attendre que one_auth soit créé si nécessaire (pour les déploiements HA)
++- name: Wait for one_auth to be created
++  ansible.builtin.wait_for:
++    path: /var/lib/one/.one/one_auth
++    timeout: 30
++  when:
++    - inventory_hostname in groups['frontend']
++    - not (one_auth_file.stat.exists | default(false))
++  ignore_errors: true
++
++# Réessayer la création de onegate_auth après l'attente
++- name: Retry creating onegate_auth file
++  ansible.builtin.copy:
++    src: /var/lib/one/.one/one_auth
++    dest: /var/lib/one/.one/onegate_auth
++    remote_src: true
++    owner: oneadmin
++    group: oneadmin
++    mode: '0600'
++    force: false
++  when:
++    - inventory_hostname in groups['frontend']
++    - not (one_auth_file.stat.exists | default(false))
++  ignore_errors: true
++
+ - name: Configure OneGate Server (:host)
+   opennebula.deploy.cfgtool:
+     dest: /etc/one/onegate-server.conf
+@@ -40,4 +86,4 @@
+           value: "{{ gate_tproxy }}"
+   notify:
+     - Sync Remotes
+-  when: gate_tproxy is defined and gate_tproxy is sequence
++  when: gate_tproxy is defined and gate_tproxy is sequence
+\ No newline at end of file
+--- a/roles/gui/tasks/main.yml
++++ b/roles/gui/tasks/main.yml
+@@ -24,6 +24,49 @@
+     name: opennebula/leader
+   when: leader is undefined
+ 
++# Créer les fichiers d'authentification nécessaires pour FireEdge
++- name: Check if one_auth exists for FireEdge
++  ansible.builtin.stat:
++    path: /var/lib/one/.one/one_auth
++  register: one_auth_file
++  when: inventory_hostname in groups['frontend']
++
++- name: Ensure sunstone_auth file exists
++  ansible.builtin.copy:
++    src: /var/lib/one/.one/one_auth
++    dest: /var/lib/one/.one/sunstone_auth
++    remote_src: true
++    owner: oneadmin
++    group: oneadmin
++    mode: '0600'
++    force: false
++  when:
++    - inventory_hostname in groups['frontend']
++    - one_auth_file.stat.exists | default(false)
++
++- name: Wait for one_auth to be created (FireEdge)
++  ansible.builtin.wait_for:
++    path: /var/lib/one/.one/one_auth
++    timeout: 30
++  when:
++    - inventory_hostname in groups['frontend']
++    - not (one_auth_file.stat.exists | default(false))
++  ignore_errors: true
++
++- name: Retry creating sunstone_auth file
++  ansible.builtin.copy:
++    src: /var/lib/one/.one/one_auth
++    dest: /var/lib/one/.one/sunstone_auth
++    remote_src: true
++    owner: oneadmin
++    group: oneadmin
++    mode: '0600'
++    force: false
++  when:
++    - inventory_hostname in groups['frontend']
++    - not (one_auth_file.stat.exists | default(false))
++  ignore_errors: true
++
+ - ansible.builtin.import_tasks:
+     file: "{{ role_path }}/tasks/config.yml"
+ 
+@@ -51,4 +94,4 @@
+ - name: Install Web Server
+   ansible.builtin.include_tasks:
+     file: "{{ role_path }}/tasks/{{ ssl.web_server }}.yml"
+-  when: ssl is defined
++  when: ssl is defined
+\ No newline at end of file

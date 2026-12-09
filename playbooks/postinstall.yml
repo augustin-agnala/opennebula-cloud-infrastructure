@@ -1,0 +1,44 @@
+---
+# Post-installation : vérifie le déploiement et affiche les points d'accès.
+# Repris du dépôt du projet. Changement pour la publication : la version
+# d'origine affichait le mot de passe oneadmin dans les logs AWX ; ici on
+# indique seulement où il se trouve.
+
+- name: Vérifier les frontends
+  hosts: frontend
+  become: true
+  tasks:
+    - name: Vérifier que le fichier d'authentification oneadmin existe
+      ansible.builtin.stat:
+        path: /var/lib/one/.one/one_auth
+      register: oneadmin_auth
+
+    - name: Vérifier que oned répond
+      ansible.builtin.command: onezone list
+      become_user: oneadmin
+      register: onezone
+      changed_when: false
+      failed_when: false
+
+    - name: Afficher les informations de connexion
+      ansible.builtin.debug:
+        msg: |
+          OpenNebula déployé sur {{ inventory_hostname }}
+          Sunstone / FireEdge : http://{{ one_vip | default(ansible_host) }}:9869
+          Utilisateur : oneadmin (mot de passe dans /var/lib/one/.one/one_auth)
+          one_auth présent : {{ oneadmin_auth.stat.exists }}
+          oned joignable : {{ onezone.rc == 0 }}
+
+- name: Vérifier les hyperviseurs
+  hosts: node
+  become: true
+  tasks:
+    - name: État de libvirtd
+      ansible.builtin.command: systemctl is-active libvirtd
+      register: libvirt_status
+      changed_when: false
+      failed_when: false
+
+    - name: Afficher l'état du nœud
+      ansible.builtin.debug:
+        msg: "{{ inventory_hostname }} ({{ ansible_host }}) : libvirtd {{ libvirt_status.stdout }}"

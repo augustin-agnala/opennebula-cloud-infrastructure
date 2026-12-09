@@ -1,0 +1,13 @@
+# clone amont de one-deploy (voir deploy/README.md)
+/one-deploy/
+# secrets locaux
+*.vault
+.vault_pass*
+.env
+# Ansible
+*.retry
+.ansible/
+# éditeurs
+.vscode/
+.idea/
+*.swp

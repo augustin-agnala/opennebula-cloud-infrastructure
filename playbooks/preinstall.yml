@@ -1,0 +1,146 @@
+---
+# Pré-installation : prépare le serveur NFS et les hôtes avant one-deploy.
+# Repris du dépôt du projet, nettoyé pour la publication : adresses passées
+# en variables d'inventaire, modules en FQCN, export NFS appliqué par handler.
+
+# 1. Serveur NFS dédié (groupe nfs)
+- name: Préparer le serveur NFS des datastores
+  hosts: nfs
+  become: true
+  vars:
+    nfs_export_path: /storage/one_datastores
+    nfs_export_opts: rw,sync,no_subtree_check,no_root_squash
+  tasks:
+    - name: Installer le serveur NFS
+      ansible.builtin.apt:
+        name: nfs-kernel-server
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Créer le répertoire exporté
+      ansible.builtin.file:
+        path: "{{ nfs_export_path }}"
+        state: directory
+        mode: "0777"   # large pendant le POC : oneadmin écrit depuis les 3 nœuds
+
+    - name: Déclarer un export par nœud du cluster
+      ansible.builtin.lineinfile:
+        path: /etc/exports
+        line: "{{ nfs_export_path }} {{ hostvars[item].ansible_host }}({{ nfs_export_opts }})"
+        create: true
+        mode: "0644"
+      loop: "{{ groups['node'] }}"
+      notify: Recharger les exports NFS
+
+  handlers:
+    - name: Recharger les exports NFS
+      ansible.builtin.shell: exportfs -ra && systemctl restart nfs-kernel-server
+      changed_when: true
+
+# 2. Préparation commune à tous les hôtes
+- name: Préparer tous les hôtes
+  hosts: all
+  become: true
+  gather_facts: true
+  tasks:
+    - name: Créer l'utilisateur ansible avec sa paire de clés
+      ansible.builtin.user:
+        name: ansible
+        generate_ssh_key: true
+        ssh_key_bits: 4096
+        state: present
+
+    - name: Créer /root/.ssh
+      ansible.builtin.file:
+        path: /root/.ssh
+        state: directory
+        mode: "0700"
+        owner: root
+        group: root
+
+    - name: Donner à root la même paire de clés (nécessaire au mode HA de one-deploy)
+      ansible.builtin.copy:
+        src: "/home/ansible/.ssh/{{ item }}"
+        dest: "/root/.ssh/{{ item }}"
+        remote_src: true
+        owner: root
+        group: root
+        mode: "{{ '0600' if item == 'id_rsa' else '0644' }}"
+      loop:
+        - id_rsa
+        - id_rsa.pub
+
+    - name: Purger les paquets OpenNebula à moitié installés (relance après échec)
+      ansible.builtin.shell: |
+        set -o pipefail
+        if dpkg -l | grep -q '^.[^i].*opennebula'; then
+          dpkg --purge --force-all 'opennebula*' 2>/dev/null || true
+          rm -rf /var/lib/dpkg/info/opennebula*
+          sed -i '/oneadmin/d' /var/lib/dpkg/statoverride 2>/dev/null || true
+          apt-get autoremove -y
+          echo purged
+        fi
+      args:
+        executable: /bin/bash
+      register: dpkg_cleanup
+      changed_when: "'purged' in dpkg_cleanup.stdout"
+      when: ansible_os_family == "Debian"
+
+    - name: Installer les paquets de base
+      ansible.builtin.apt:
+        name:
+          - python-is-python3
+          - nfs-common
+          - rpcbind
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+      when: ansible_os_family == "Debian"
+
+    - name: Démarrer et activer rpcbind
+      ansible.builtin.systemd:
+        name: rpcbind
+        state: started
+        enabled: true
+
+# 3. Paquets propres à chaque rôle
+- name: Préparer les hyperviseurs
+  hosts: node
+  become: true
+  tasks:
+    - name: Installer netplan
+      ansible.builtin.apt:
+        name: netplan.io
+        state: present
+
+- name: Préparer les frontends
+  hosts: frontend
+  become: true
+  tasks:
+    - name: Installer curl et gnupg2 (dépôt OpenNebula)
+      ansible.builtin.apt:
+        name: [curl, gnupg2]
+        state: present
+
+# 4. Contrôle final : l'export NFS est-il visible depuis chaque nœud ?
+- name: Vérifier l'accès NFS
+  hosts: frontend:node
+  become: true
+  tasks:
+    - name: Lister les exports du serveur NFS
+      ansible.builtin.command: "showmount -e {{ nfs_server_ip }}"
+      register: nfs_test
+      changed_when: false
+      failed_when: false
+      until: nfs_test.rc == 0
+      retries: 5
+      delay: 5
+      when: nfs_server_ip is defined
+
+    - name: Prévenir si le serveur NFS ne répond pas
+      ansible.builtin.debug:
+        msg: "ATTENTION : le serveur NFS {{ nfs_server_ip }} ne répond pas"
+      when:
+        - nfs_server_ip is defined
+        - nfs_test.rc != 0

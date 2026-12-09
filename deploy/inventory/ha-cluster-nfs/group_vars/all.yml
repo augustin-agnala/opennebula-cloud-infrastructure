@@ -1,0 +1,4 @@
+---
+timezone: Europe/Paris
+features:
+  prometheus: false

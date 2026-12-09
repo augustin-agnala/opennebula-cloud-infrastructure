@@ -1,0 +1,31 @@
+// Architecture du POC HA-Cluster-NFS (adressage fictif)
+digraph architecture_poc {
+  graph [rankdir=TB, bgcolor="white", fontname="Inter", fontsize=13, nodesep=0.5, ranksep=0.65, splines=spline, pad=0.3, compound=true];
+  node  [shape=box, style="rounded,filled", fontname="Inter", fontsize=12, color="#334155", fillcolor="#F1F5F9", penwidth=1.1, margin="0.18,0.10"];
+  edge  [color="#475569", penwidth=1.2, arrowsize=0.7, fontname="Inter", fontsize=11, fontcolor="#334155"];
+
+  subgraph cluster_admin {
+    label="Administration"; color="#94A3B8"; penwidth=0.8; fontname="Inter"; fontsize=12; style="rounded"; labeljust=l;
+    admin [label="Administrateur\n(Sunstone / CLI)"];
+    awx   [label="AWX sur K3s\n(VM Debian 12)", fillcolor="#DCFCE7"];
+  }
+
+  vip [label="OpenNebula 7.0 en HA : 3 frontends Raft\nVIP 10.10.0.10 portée par le leader", fillcolor="#E0F2FE"];
+
+  subgraph cluster_ha {
+    label=""; color="#94A3B8"; penwidth=0.8; style="rounded"; margin=14;
+    n1 [label="one-ha-node01\nfrontend (oned, FireEdge)\nhyperviseur KVM", fillcolor="#DCFCE7"];
+    n2 [label="one-ha-node02\nfrontend (oned, FireEdge)\nhyperviseur KVM", fillcolor="#DCFCE7"];
+    n3 [label="one-ha-node03\nfrontend (oned, FireEdge)\nhyperviseur KVM", fillcolor="#DCFCE7"];
+    { rank=same; n1 -> n2 -> n3 [style=invis]; }
+  }
+
+  ovs [label="Réseau de management 10.10.0.0/24\nbridge br-ovs (Open vSwitch) sur chaque hôte", fillcolor="#E0F2FE"];
+  nfs [label="Stockage partagé : serveur one-nfs\nexport /storage/one_datastores", fillcolor="#FEF3C7"];
+
+  admin -> vip [label=" HTTP / XML-RPC"];
+  awx -> n3 [label=" SSH + Ansible\n (tous les hôtes)", style=dashed, lhead=cluster_ha];
+  vip -> n1; vip -> n2; vip -> n3;
+  n1 -> ovs [arrowhead=none]; n2 -> ovs [arrowhead=none]; n3 -> ovs [arrowhead=none];
+  ovs -> nfs [label=" NFSv4\n /var/lib/one/datastores"];
+}

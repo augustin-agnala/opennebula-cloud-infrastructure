@@ -1,0 +1,40 @@
+---
+# Volumes persistants d'AWX sur un K3s mono-nœud (hostPath).
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: awx-postgres-13-volume
+spec:
+  accessModes: [ReadWriteOnce]
+  persistentVolumeReclaimPolicy: Retain
+  capacity:
+    storage: 8Gi
+  storageClassName: local-path
+  hostPath:
+    path: /data/postgres-13
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: awx-projects-volume
+spec:
+  accessModes: [ReadWriteOnce]
+  persistentVolumeReclaimPolicy: Retain
+  capacity:
+    storage: 2Gi
+  storageClassName: local-path
+  hostPath:
+    path: /data/projects
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: awx-projects-claim
+  namespace: awx
+spec:
+  accessModes: [ReadWriteOnce]
+  volumeMode: Filesystem
+  resources:
+    requests:
+      storage: 2Gi
+  storageClassName: local-path

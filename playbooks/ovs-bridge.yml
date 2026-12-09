@@ -1,0 +1,91 @@
+---
+# Bridge Open vSwitch br-ovs sur l'interface physique de chaque hôte.
+#
+# Code reconstruit pour la publication : pendant le projet, la bascule était
+# faite à la main en suivant la procédure du README (fichier
+# /etc/network/interfaces avec ovs_type OVSBridge / OVSPort). Ce playbook
+# reprend exactement cette configuration, de façon idempotente.
+#
+# Point délicat rencontré pendant le projet : l'IP de management passe de
+# l'interface physique au bridge, donc la session SSH peut tomber au moment
+# du redémarrage réseau. Le playbook écrit la configuration, puis relance le
+# réseau en tâche de fond et attend que l'hôte revienne.
+
+- name: Configurer le bridge Open vSwitch br-ovs
+  hosts: frontend:node
+  become: true
+  gather_facts: true
+  serial: 1                       # un hôte à la fois : on ne coupe pas tout le cluster
+  vars:
+    ovs_bridge: br-ovs
+    ovs_uplink: "{{ ansible_default_ipv4.interface }}"
+    ovs_address: "{{ ansible_host }}"
+    ovs_prefix: "{{ mgmt_prefix | default(24) }}"
+    ovs_gateway: "{{ mgmt_gateway }}"
+    ovs_dns: "{{ mgmt_dns | default(mgmt_gateway) }}"
+  tasks:
+    - name: Ignorer un hôte déjà basculé sur br-ovs
+      ansible.builtin.meta: end_host
+      when: ansible_default_ipv4.interface == ovs_bridge
+
+    - name: Installer Open vSwitch et ifupdown
+      ansible.builtin.apt:
+        name: [openvswitch-switch, ifupdown]
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Sauvegarder /etc/network/interfaces (une seule fois)
+      ansible.builtin.copy:
+        src: /etc/network/interfaces
+        dest: /etc/network/interfaces.pre-ovs
+        remote_src: true
+        force: false
+        mode: "0644"
+
+    - name: Écrire la configuration OVS
+      ansible.builtin.copy:
+        dest: /etc/network/interfaces
+        mode: "0644"
+        content: |
+          # Géré par Ansible (playbooks/ovs-bridge.yml)
+          source /etc/network/interfaces.d/*
+
+          auto lo
+          iface lo inet loopback
+
+          # Le switch virtuel porte l'IP de management
+          allow-ovs {{ ovs_bridge }}
+          iface {{ ovs_bridge }} inet static
+              address {{ ovs_address }}/{{ ovs_prefix }}
+              gateway {{ ovs_gateway }}
+              dns-nameservers {{ ovs_dns }}
+              ovs_type OVSBridge
+              ovs_ports {{ ovs_uplink }}
+
+          # L'interface physique devient un simple port du switch
+          allow-ovs {{ ovs_uplink }}
+          iface {{ ovs_uplink }} inet manual
+              ovs_bridge {{ ovs_bridge }}
+              ovs_type OVSPort
+      register: ovs_conf
+
+    - name: Relancer le réseau en arrière-plan (la session SSH peut couper)
+      ansible.builtin.shell: >
+        nohup sh -c 'sleep 2; systemctl restart networking' >/dev/null 2>&1 &
+      async: 1
+      poll: 0
+      changed_when: true
+      when: ovs_conf.changed
+
+    - name: Attendre le retour de l'hôte sur br-ovs
+      ansible.builtin.wait_for_connection:
+        delay: 10
+        timeout: 180
+      when: ovs_conf.changed
+
+    - name: Vérifier que br-ovs porte bien l'interface physique
+      ansible.builtin.command: "ovs-vsctl list-ports {{ ovs_bridge }}"
+      register: ovs_ports
+      changed_when: false
+      failed_when: ovs_uplink not in ovs_ports.stdout_lines

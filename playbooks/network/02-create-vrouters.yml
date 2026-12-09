@@ -1,0 +1,302 @@
+---
+# Routeurs virtuels (appliance « Service Virtual Router » du marketplace) :
+# un VRouter par nœud, NAT et routage activés, attaché à son WAN.
+# Repris du dépôt du projet (travail partagé de l'équipe), nettoyé : mot de
+# passe de l'appliance passé en variable chiffrée, index keepalived corrigé.
+- name: Préparation - Collecte des informations des nœuds
+  hosts: node
+  gather_facts: yes
+  become: false
+  tasks:
+    - name: Extraire les informations du nœud
+      set_fact:
+        node_name: "{{ inventory_hostname }}"
+        node_ip: "{{ ansible_host }}"
+        wan_name: "public-wan-{{ inventory_hostname }}"
+        vrouter_name: "vrouter-core-{{ inventory_hostname }}"
+
+- name: Création des VRouters HA avec Virtual Router Service
+  hosts: localhost
+  connection: local
+  gather_facts: no
+  become: false
+  vars:
+    one_auth: "oneadmin:{{ hostvars[groups['node'][0]]['one_pass'] }}"
+    one_endpoint: "http://{{ hostvars[groups['node'][0]]['one_vip'] }}:2633/RPC2"
+    marketplace_app_name: "Service Virtual Router"
+    vrouter_memory: "512"
+    vrouter_cpu: "1"
+    vrouter_username: "admin"
+    vrouter_password: "{{ vault_vrouter_password }}"
+
+  tasks:
+    # ========== ÉTAPE 1: Vérification des WANs ==========
+    - name: Vérifier l'existence des réseaux WAN
+      shell: |
+        export ONE_AUTH="{{ one_auth }}"
+        onevnet list --csv | grep "{{ hostvars[item]['wan_name'] }}"
+      environment:
+        ONE_XMLRPC: "{{ one_endpoint }}"
+      register: wan_exists
+      failed_when: wan_exists.rc != 0
+      changed_when: false
+      loop: "{{ groups['node'] }}"
+
+    - name: Récupérer les IDs des WANs
+      shell: |
+        export ONE_AUTH="{{ one_auth }}"
+        onevnet list --csv | grep "{{ hostvars[item]['wan_name'] }}" | cut -d',' -f1
+      environment:
+        ONE_XMLRPC: "{{ one_endpoint }}"
+      register: wan_ids
+      changed_when: false
+      loop: "{{ groups['node'] }}"
+
+    - name: Confirmer la présence des WANs
+      debug:
+        msg: "WAN trouvé: {{ hostvars[item.item]['wan_name'] }} (ID: {{ item.stdout }})"
+      loop: "{{ wan_ids.results }}"
+
+    # ========== ÉTAPE 2: Vérification/Import du Service Virtual Router ==========
+    - name: Vérifier si l'image Virtual Router existe
+      shell: |
+        export ONE_AUTH="{{ one_auth }}"
+        oneimage list --csv | grep -i "Service Virtual Router" || true
+      environment:
+        ONE_XMLRPC: "{{ one_endpoint }}"
+      register: image_check
+      changed_when: false
+
+    - name: Vérifier si le template Virtual Router existe
+      shell: |
+        export ONE_AUTH="{{ one_auth }}"
+        onetemplate list --csv | grep -i "Service Virtual Router" || true
+      environment:
+        ONE_XMLRPC: "{{ one_endpoint }}"
+      register: template_check
+      changed_when: false
+
+    - name: Rechercher l'app dans le marketplace
+      shell: |
+        export ONE_AUTH="{{ one_auth }}"
+        onemarketapp list --csv | grep -i "Service Virtual Router" | head -n1
+      environment:
+        ONE_XMLRPC: "{{ one_endpoint }}"
+      register: marketplace_app
+      when: image_check.stdout == "" or template_check.stdout == ""
+      changed_when: false
+
+    - name: Récupérer l'ID de l'app marketplace
+      set_fact:
+        marketplace_app_id: "{{ marketplace_app.stdout.split(',')[0] }}"
+      when:
+        - marketplace_app is defined
+        - marketplace_app.stdout != ""
+
+    - name: Importer l'app depuis le marketplace
+      shell: |
+        export ONE_AUTH="{{ one_auth }}"
+        onemarketapp export {{ marketplace_app_id }} "Service Virtual Router" -d default
+      environment:
+        ONE_XMLRPC: "{{ one_endpoint }}"
+      when:
+        - marketplace_app_id is defined
+        - (image_check.stdout == "" or template_check.stdout == "")
+      register: marketplace_import
+
+    - name: Attendre que l'image soit prête
+      shell: |
+        export ONE_AUTH="{{ one_auth }}"
+        oneimage show "Service Virtual Router" | grep STATE | awk '{print $3}'
+      environment:
+        ONE_XMLRPC: "{{ one_endpoint }}"
+      register: image_state
+      until: image_state.stdout == "READY"
+      retries: 60
+      delay: 5
+      when: marketplace_import is defined and marketplace_import.changed
+
+    # ========== ÉTAPE 3: Récupération des IDs ==========
+    - name: Récupérer l'ID de l'image Virtual Router
+      shell: |
+        export ONE_AUTH="{{ one_auth }}"
+        oneimage list --csv | grep -i "Service Virtual Router" | head -n1 | cut -d',' -f1
+      environment:
+        ONE_XMLRPC: "{{ one_endpoint }}"
+      register: image_id_result
+      changed_when: false
+
+    - name: Récupérer l'ID du template Virtual Router
+      shell: |
+        export ONE_AUTH="{{ one_auth }}"
+        onetemplate list --csv | grep -i "Service Virtual Router" | head -n1 | cut -d',' -f1
+      environment:
+        ONE_XMLRPC: "{{ one_endpoint }}"
+      register: template_id_result
+      changed_when: false
+
+    - name: Enregistrer les IDs
+      set_fact:
+        vr_image_id: "{{ image_id_result.stdout }}"
+        vr_template_id: "{{ template_id_result.stdout }}"
+
+    - name: Afficher les IDs récupérés
+      debug:
+        msg:
+          - "Image ID: {{ vr_image_id }}"
+          - "Template ID: {{ vr_template_id }}"
+
+    # ========== ÉTAPE 4: Modification du template avec USERNAME/PASSWORD ==========
+    - name: Créer le fichier de mise à jour du template
+      copy:
+        dest: "/tmp/update_template_{{ vr_template_id }}.txt"
+        content: |
+          CONTEXT = [
+            USERNAME = "{{ vrouter_username }}",
+            PASSWORD = "{{ vrouter_password }}"
+          ]
+
+    - name: Mettre à jour le template avec USERNAME et PASSWORD
+      shell: |
+        export ONE_AUTH="{{ one_auth }}"
+        onetemplate update {{ vr_template_id }} -a /tmp/update_template_{{ vr_template_id }}.txt
+      environment:
+        ONE_XMLRPC: "{{ one_endpoint }}"
+      register: template_update
+      failed_when: false
+
+    # ========== ÉTAPE 5: Création des objets VRouter pour chaque nœud ==========
+    - name: Vérifier si les VRouters existent déjà
+      shell: |
+        export ONE_AUTH="{{ one_auth }}"
+        onevrouter list --csv | grep "{{ hostvars[item]['vrouter_name'] }}" || true
+      environment:
+        ONE_XMLRPC: "{{ one_endpoint }}"
+      register: vrouter_checks
+      changed_when: false
+      loop: "{{ groups['node'] }}"
+
+    - name: Créer les fichiers de configuration des VRouters
+      copy:
+        dest: "/tmp/{{ hostvars[item.item]['vrouter_name'] }}.txt"
+        content: |
+          NAME = "{{ hostvars[item.item]['vrouter_name'] }}"
+          KEEPALIVED_ID = "{{ 50 + loop_index0 }}"
+          KEEPALIVED_PASSWORD = "{{ hostvars[groups['node'][0]]['one_pass'] }}"
+      when: item.stdout == ""
+      loop: "{{ vrouter_checks.results }}"
+      loop_control:
+        index_var: loop_index0
+
+    - name: Créer les objets VRouter
+      shell: |
+        export ONE_AUTH="{{ one_auth }}"
+        onevrouter create /tmp/{{ hostvars[item.item]['vrouter_name'] }}.txt
+      environment:
+        ONE_XMLRPC: "{{ one_endpoint }}"
+      when: item.stdout == ""
+      loop: "{{ vrouter_checks.results }}"
+      register: vrouter_creations
+
+    - name: Récupérer les IDs des VRouters
+      shell: |
+        export ONE_AUTH="{{ one_auth }}"
+        onevrouter list --csv | grep "{{ hostvars[item]['vrouter_name'] }}" | cut -d',' -f1
+      environment:
+        ONE_XMLRPC: "{{ one_endpoint }}"
+      register: vrouter_ids
+      changed_when: false
+      loop: "{{ groups['node'] }}"
+
+    # ========== ÉTAPE 6: Création et instanciation des VMs pour chaque VRouter ==========
+    - name: Créer les templates VM avec configuration complète
+      copy:
+        dest: "/tmp/{{ hostvars[item.item]['vrouter_name'] }}_vm_template.txt"
+        content: |
+          NAME = "{{ hostvars[item.item]['vrouter_name'] }}-vm"
+          MEMORY = "{{ vrouter_memory }}"
+          CPU = "{{ vrouter_cpu }}"
+          DISK = [
+            IMAGE_ID = "{{ vr_image_id }}"
+          ]
+          NIC = [
+            NETWORK_ID = "{{ item.stdout }}",
+            MODEL = "virtio"
+          ]
+          CONTEXT = [
+            NETWORK = "YES",
+            SSH_PUBLIC_KEY = "$USER[SSH_PUBLIC_KEY]",
+            USERNAME = "{{ vrouter_username }}",
+            PASSWORD = "{{ vrouter_password }}",
+            ONEAPP_VNF_ROUTER4_ENABLED = "YES",
+            ONEAPP_VNF_NAT4_ENABLED = "YES",
+            ONEAPP_VNF_NAT4_INTERFACES_OUT = "eth0",
+            ONEAPP_VNF_DHCP4_ENABLED = "NO"
+          ]
+          SCHED_REQUIREMENTS = "HOSTNAME=\"{{ hostvars[item.item]['node_name'] }}\""
+      loop: "{{ wan_ids.results }}"
+
+    - name: Créer les templates VM temporaires
+      shell: |
+        export ONE_AUTH="{{ one_auth }}"
+        onetemplate create /tmp/{{ hostvars[item]['vrouter_name'] }}_vm_template.txt
+      environment:
+        ONE_XMLRPC: "{{ one_endpoint }}"
+      loop: "{{ groups['node'] }}"
+      register: temp_template_creations
+
+    - name: Récupérer les IDs des templates temporaires
+      shell: |
+        export ONE_AUTH="{{ one_auth }}"
+        onetemplate list --csv | grep "{{ hostvars[item]['vrouter_name'] }}-vm" | cut -d',' -f1
+      environment:
+        ONE_XMLRPC: "{{ one_endpoint }}"
+      register: temp_template_ids
+      changed_when: false
+      loop: "{{ groups['node'] }}"
+
+    # ========== ÉTAPE 7: Instanciation des VRouters ==========
+    - name: Instancier les VRouters avec leurs templates configurés
+      shell: |
+        export ONE_AUTH="{{ one_auth }}"
+        onevrouter instantiate {{ vrouter_ids.results[index].stdout }} {{ item.stdout }} --name "{{ hostvars[groups['node'][index]]['vrouter_name'] }}-instance"
+      environment:
+        ONE_XMLRPC: "{{ one_endpoint }}"
+      loop: "{{ temp_template_ids.results }}"
+      loop_control:
+        index_var: index
+      register: vrouter_instantiations
+
+    - name: Attendre que les VMs des VRouters soient en cours d'exécution
+      shell: |
+        export ONE_AUTH="{{ one_auth }}"
+        onevm list --csv | grep "{{ hostvars[item]['vrouter_name'] }}-instance" | cut -d',' -f6
+      environment:
+        ONE_XMLRPC: "{{ one_endpoint }}"
+      register: vm_states
+      until: vm_states.stdout == "runn" or vm_states.stdout == "RUNNING"
+      retries: 30
+      delay: 10
+      changed_when: false
+      loop: "{{ groups['node'] }}"
+
+    - name: Nettoyer les templates temporaires
+      shell: |
+        export ONE_AUTH="{{ one_auth }}"
+        onetemplate delete {{ item.stdout }}
+      environment:
+        ONE_XMLRPC: "{{ one_endpoint }}"
+      loop: "{{ temp_template_ids.results }}"
+      failed_when: false
+
+    - name: Résumé de la création des VRouters
+      debug:
+        msg:
+          - "=== VRouter créé avec succès ==="
+          - "Nom: {{ hostvars[item.item]['vrouter_name'] }}"
+          - "ID: {{ item.stdout }}"
+          - "WAN: {{ hostvars[item.item]['wan_name'] }}"
+          - "Nœud cible: {{ hostvars[item.item]['node_name'] }}"
+          - "Image ID: {{ vr_image_id }}"
+          - "Template ID: {{ vr_template_id }}"
+      loop: "{{ vrouter_ids.results }}"

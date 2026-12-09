@@ -1,0 +1,43 @@
+stages:
+  - generate-report
+
+variables:
+  ALLURE_RESULTS_DIR: "allure-results"
+  ALLURE_SERVICE_URL: "http://allure-service:5050"
+  PROJECT_ID: "opennebula-tests"
+
+upload_to_allure:
+  stage: generate-report
+  image: curlimages/curl:latest
+  tags:
+    - docker
+  script:
+    - echo "Vérification / création du projet Allure..."
+    - |
+      curl -X POST "${ALLURE_SERVICE_URL}/allure-docker-service/projects" \
+        -H "Content-Type: application/json" \
+        -d "{\"id\": \"${PROJECT_ID}\"}"
+
+    - echo "Upload des résultats..."
+
+    - ls -la ${ALLURE_RESULTS_DIR}/
+
+    - BUILD_NUMBER=$(date +%Y%m%d_%H%M%S)
+
+    - |
+      for file in ${ALLURE_RESULTS_DIR}/*; do
+        echo "Uploading $(basename $file)..."
+        curl -X POST "${ALLURE_SERVICE_URL}/allure-docker-service/send-results?project_id=${PROJECT_ID}" \
+          -H "Content-Type: multipart/form-data" \
+          -F "files[]=@${file}"
+      done
+
+    - echo "Génération du rapport..."
+    - curl -X GET "${ALLURE_SERVICE_URL}/allure-docker-service/generate-report?project_id=${PROJECT_ID}&execution_name=${BUILD_NUMBER}"
+
+    - echo "Rapport Allure :"
+    - echo "https://allure.example.com/allure-docker-service/projects/${PROJECT_ID}/reports/latest/"
+
+  only:
+    - main
+    - triggers

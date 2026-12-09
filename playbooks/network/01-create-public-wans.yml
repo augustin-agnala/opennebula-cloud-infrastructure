@@ -1,0 +1,118 @@
+---
+# Réseaux WAN des routeurs virtuels : un réseau OVS (sans VLAN) d'une seule IP
+# par nœud, créé avec la CLI OpenNebula depuis le premier frontend.
+# Le WAN des routeurs est le réseau de management des hôtes (bridge br-ovs) :
+# chaque routeur prend l'IP qui suit celle de son nœud.
+# Repris du dépôt du projet (travail partagé de l'équipe), nettoyé : plan
+# d'adressage remplacé par les variables de l'inventaire (fictif).
+- name: Préparation - Collecte des informations des nœuds
+  hosts: node
+  gather_facts: yes
+  become: false
+  tasks:
+    - name: Extraire les informations du nœud
+      set_fact:
+        node_name: "{{ inventory_hostname }}"
+        node_ip: "{{ ansible_host }}"
+        wan_name: "public-wan-{{ inventory_hostname }}"
+
+    - name: Calculer l'IP WAN (IP du nœud + 1)
+      set_fact:
+        wan_ip: "{{ node_ip.split('.')[0:3] | join('.') }}.{{ node_ip.split('.')[3] | int + 1 }}"
+
+    - name: Afficher les informations du WAN à créer
+      debug:
+        msg:
+          - "Nœud: {{ node_name }}"
+          - "WAN Name: {{ wan_name }}"
+          - "IP WAN: {{ wan_ip }}"
+
+- name: Création des 3 réseaux WAN dans OpenNebula
+  hosts: one-ha-node01
+  gather_facts: no
+  become: true
+  become_user: oneadmin
+  vars:
+    one_auth: "oneadmin:{{ one_pass }}"
+    one_endpoint: "http://{{ one_vip }}:2633/RPC2"
+    wan_network: "{{ ansible_host.split('.')[0:3] | join('.') }}.0"   # réseau /24 de management
+    wan_netmask: "255.255.255.0"
+    wan_gateway: "{{ mgmt_gateway }}"
+    wan_dns: "{{ mgmt_dns | default(mgmt_gateway) }}"
+    wan_bridge: "br-ovs"
+
+  tasks:
+    - name: Vérifier si les réseaux WAN existent déjà
+      shell: |
+        export ONE_AUTH="{{ one_auth }}"
+        onevnet list --csv | grep "{{ hostvars[item]['wan_name'] }}" || echo "NOT_FOUND"
+      environment:
+        ONE_XMLRPC: "{{ one_endpoint }}"
+      register: wan_check
+      changed_when: false
+      loop: "{{ groups['node'] }}"
+      loop_control:
+        label: "{{ hostvars[item]['wan_name'] }}"
+
+    - name: Créer les fichiers de configuration des réseaux WAN
+      copy:
+        dest: "/tmp/{{ hostvars[item.item]['wan_name'] }}.txt"
+        content: |
+          NAME = "{{ hostvars[item.item]['wan_name'] }}"
+          VN_MAD = "ovswitch"
+          BRIDGE = "{{ wan_bridge }}"
+          VLAN = "NO"
+          AR = [
+              TYPE = "IP4",
+              IP = "{{ hostvars[item.item]['wan_ip'] }}",
+              SIZE = 1,
+              NETWORK_ADDRESS = "{{ wan_network }}",
+              NETWORK_MASK = "{{ wan_netmask }}",
+              GATEWAY = "{{ wan_gateway }}",
+              DNS = "{{ wan_dns }}"
+          ]
+        mode: '0644'
+      when: "'NOT_FOUND' in item.stdout"
+      loop: "{{ wan_check.results }}"
+      loop_control:
+        label: "{{ hostvars[item.item]['wan_name'] }}"
+
+    - name: Créer les réseaux WAN dans OpenNebula
+      shell: |
+        export ONE_AUTH="{{ one_auth }}"
+        onevnet create /tmp/{{ hostvars[item.item]['wan_name'] }}.txt
+      environment:
+        ONE_XMLRPC: "{{ one_endpoint }}"
+      when: "'NOT_FOUND' in item.stdout"
+      loop: "{{ wan_check.results }}"
+      loop_control:
+        label: "{{ hostvars[item.item]['wan_name'] }}"
+      register: wan_creation
+
+    - name: Récupérer les IDs des réseaux WAN créés
+      shell: |
+        export ONE_AUTH="{{ one_auth }}"
+        onevnet list --csv | grep "{{ hostvars[item]['wan_name'] }}" | cut -d',' -f1
+      environment:
+        ONE_XMLRPC: "{{ one_endpoint }}"
+      register: wan_ids
+      loop: "{{ groups['node'] }}"
+      changed_when: false
+      loop_control:
+        label: "{{ hostvars[item]['wan_name'] }}"
+
+    - name: Afficher le résumé des 3 WANs créés
+      debug:
+        msg:
+          - "=========================================="
+          - "WAN Routeur : {{ hostvars[item.item]['wan_name'] }}"
+          - "ID OpenNebula : {{ item.stdout }}"
+          - "IP WAN : {{ hostvars[item.item]['wan_ip'] }}"
+          - "Nœud associé : {{ item.item }} ({{ hostvars[item.item]['node_ip'] }})"
+          - "Réseau : {{ wan_network }}/24"
+          - "Gateway : {{ wan_gateway }}"
+          - "DNS : {{ wan_dns }}"
+          - "=========================================="
+      loop: "{{ wan_ids.results }}"
+      loop_control:
+        label: "{{ hostvars[item.item]['wan_name'] }}"

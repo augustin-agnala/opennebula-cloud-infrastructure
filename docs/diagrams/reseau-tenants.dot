@@ -1,0 +1,27 @@
+// Réseau des tenants : routeur virtuel, LAN isolés, bastion (adressage fictif)
+digraph reseau_tenants {
+  graph [rankdir=TB, bgcolor="white", fontname="Inter", fontsize=13, nodesep=0.6, ranksep=0.6, splines=spline, pad=0.3, compound=true];
+  node  [shape=box, style="rounded,filled", fontname="Inter", fontsize=12, color="#334155", fillcolor="#F1F5F9", penwidth=1.1, margin="0.18,0.10"];
+  edge  [color="#475569", penwidth=1.2, arrowsize=0.7, fontname="Inter", fontsize=11, fontcolor="#334155"];
+
+  user [label="Étudiants et enseignants"];
+  wan  [label="Réseau public du lab (management 10.10.0.0/24)\nbridge br-ovs, réseau OpenNebula « public-wan »", fillcolor="#E0F2FE"];
+
+  vr  [label="Routeur virtuel\n(appliance Service Virtual Router)\nNAT, passerelle .1 de chaque LAN", fillcolor="#DCFCE7"];
+  bas [label="Bastion SSH (Alpine)\nune interface sur le WAN\net une sur chaque LAN", fillcolor="#DCFCE7"];
+
+  subgraph cluster_lans {
+    label="Réseaux privés des tenants : VXLAN sur br-ovs, VLAN ID automatique, MTU 1450";
+    labeljust=l; labelloc=b; color="#94A3B8"; penwidth=0.8; fontname="Inter"; fontsize=12; style="rounded";
+    a [label="LAN tenant A\n10.100.0.0/24\nVMs du TP", fillcolor="#E0F2FE"];
+    b [label="LAN tenant B\n10.100.1.0/24\nVMs du TP", fillcolor="#E0F2FE"];
+    c [label="LAN tenant N\n10.100.n.0/24\nVMs du TP", fillcolor="#E0F2FE"];
+    { rank=same; a -> b -> c [style=invis]; }
+  }
+
+  user -> wan [label=" web (Sunstone) / SSH"];
+  wan -> vr  [dir=both, label=" trafic sortant (NAT)"];
+  wan -> bas [label=" SSH"];
+  vr  -> a [dir=both, lhead=cluster_lans];
+  bas -> c [style=dashed, lhead=cluster_lans, label=" rebond SSH"];
+}
